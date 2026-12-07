@@ -1781,6 +1781,12 @@ function reconcileOnLoad(){
      доходы и категории могли приехать от другой стороны, а снимок pot остаться
      от этой. Порядок важен — reconcileRates считает норму от pot. */
   syncPotOpen();
+  /* Разовое выравнивание текущего бюджета при переходе на «А1» (07.12.2026):
+     перекос, накопленный старым сведением, иначе дожил бы до конца периода.
+     Метка `eqV` едет с бюджетом при слиянии — второе устройство не повторит. */
+  if(cur&&cur.eqV!==1&&typeof cur.pot==='number'){
+    cur.eqV=1;equalizeRates(cur);changed=true;
+  }
   /* Сводим только текущий бюджет: у закрытого периода ставку менять нечего,
      а у будущего начисление ещё не началось. Если всё сходится — молча выходит. */
   if(reconcileRates(cur))changed=true;
@@ -1849,8 +1855,51 @@ function recalcDaily(b){
      Симметрия при этом не теряется, а становится точной: основание
      (котёл минус прожитое) от истории правок не зависит, поэтому
      «+100 000, потом −100 000» возвращает исходную ставку до копейки —
-     чего приращение как раз и не гарантировало. */
-  if(!reconcileRates(b))b.dailyBudget=Math.max(0,rateOn(b,t));
+     чего приращение как раз и не гарантировало.
+
+     С 07.12.2026 (решение Антона, «А1») правка не сводит, а ВЫРАВНИВАЕТ —
+     см. equalizeRates: остаток на сегодня и норма на каждый следующий день
+     становятся одним числом. */
+  equalizeRates(b);
+}
+/* ── ВЫРАВНИВАНИЕ ПРИ ПРАВКЕ ───────────────────
+   Сведение (reconcileRates) не трогает прожитые дни, и правка в середине
+   периода копила перекос: 7 декабря 2026 экран писал «осталось на сегодня
+   32 202 ₽, завтра +1 605 ₽». Подаренные деньги легли в доход — норма
+   выросла, пару дней начислялась по высокой ставке, потом котёл урезали —
+   и срез лёг только на будущие дни, а начисленное по высокой ставке осталось
+   «на сегодня». Сумма сходилась (70 722 ₽ на дневные до конца), врало
+   распределение: потратишь 32 тысячи сегодня — дальше по 1 605 в день.
+   Антон выбрал «А1»: при правке доходов, лимитов или перерасходе всё
+   свободное на дневные делится поровну на оставшиеся дни, сегодня включая.
+   Свободное = котёл − дневные траты ДО сегодня. Прожитым дням переписывается
+   ставка так, чтобы начисленное за них равнялось потраченному за них, —
+   ровно столько, сколько нужно для `calcDayBal`; инвариант «начисления =
+   котёл» при этом держится. Между правками сэкономленное копится как раньше:
+   ежедневное сведение (reconcileRates) выравниванием не занимается.
+   Свободное меньше нуля — долг: прожитым начисляется D + free, и экран
+   показывает минус, а не теряет его. */
+function dailyBefore(b,d){
+  var s=0;
+  for(var i=0;i<S.txs.length;i++){
+    var tx=S.txs[i];
+    if(tx.budgetId===b.id&&!tx.plannedCatId&&tx.date<d)s+=tx.amount;
+  }
+  return s;
+}
+function equalizeRates(b){
+  if(!b||typeof b.pot!=='number')return false;
+  var t=today(),start=accrualStart(b);
+  if(t<start||t>b.dateTo)return false;
+  var spent=dailyBefore(b,t);
+  var free=b.pot-spent, left=getDays(t,b.dateTo), want=free/left;
+  var segs=[];
+  if(t>start)segs.push({from:b.dateFrom,v:(spent+Math.min(0,free))/daysBw(start,t)});
+  segs.push({from:t,v:want});
+  b.rates=segs;
+  b.dailyBudget=Math.max(0,want);
+  touch(b);
+  return true;
 }
 /* Сколько всего ушло сверх лимитов. Ровно на эту сумму перерасход придавил
    дневную норму, поэтому число выносится на экран: без него падение нормы
@@ -2176,9 +2225,12 @@ var ICO_CHEV='<path d="M6 9l6 6 6-6"/>';
 /* Меню периода — выпадает сверху вниз от заголовка, как раньше */
 function rDrop(b,bal){
   var total=calcTotalBal(b),aid=b.id,td=today(),ovT=ovTotal(b);
-  /* «Осталось сегодня» + «ещё начислят» должно давать общий остаток —
-     видно глазами, без консоли */
+  /* «Осталось сегодня» + «ещё начислят» + «отложено на категории» должно
+     давать общий остаток — видно глазами, без консоли. До 07.12.2026 строки
+     «отложено» не было, и сумма сходилась только при выбранных до дна
+     лимитах: при неистраченных экран сам себя опровергал. */
   var futAcc=accrued(b,nextDay(td),b.dateTo);
+  var resv=0;for(var ri=0;ri<b.planned.length;ri++){var rq=calcCatRem(b,b.planned[ri].id);if(rq>0)resv+=rq;}
   var sorted=S.budgets.slice().sort(function(a,c){return a.dateFrom.localeCompare(c.dateFrom);});
   var others=sorted.filter(function(x){return x.id!==aid;});
   /* Незакончившиеся периоды — отдельными строками, прошедшие — в архиве */
@@ -2233,6 +2285,7 @@ function rDrop(b,bal){
           (td<b.dateTo?row('Прибавится завтра',fmt(b.dailyBudget)):'')+
           (ovT>0?row('Съел перерасход','−'+fmt(ovT),'rd'):'')+
           (futAcc>0?row('Ещё начислят до '+fmtSh(b.dateTo),fmt(futAcc)):'')+
+          (resv>0?row('Отложено на категории',fmt(resv)):'')+
           row('Общий остаток',fmt(total),total>=0?'gd':'rd',true))+
     '</div>'+
     '<div class="drop-acts">'+
@@ -2874,6 +2927,12 @@ function updTrPrev(){
   var fC=getRem(fid),fN=fid?fC-amt:dayNew,tC=getRem(tid),tN=tid?tC+amt:dayNew;
   var rows='<div class="trprow"><span>'+esc(getName(fid))+'</span><span>'+fmt(fC)+' → <b style="color:'+(fN<0?'var(--rd)':'var(--gd)')+'">'+fmt(fN)+'</b></span></div>';
   rows+='<div class="trprow"><span>'+esc(getName(tid))+'</span><span>'+fmt(tC)+' → <b style="color:'+(tN<0?'var(--rd)':'var(--gd)')+'">'+fmt(tN)+'</b></span></div>';
+  /* Перевод между двумя категориями с 07.12.2026 («А1») двигает и остаток
+     на сегодня: правка выравнивает всё свободное на дневные по дням. Не
+     показать его — подсказка разойдётся с итогом перевода. */
+  if(fid&&tid&&cb&&Math.abs(dayNew-_trCtx.dayBal)>=0.5){
+    rows+='<div class="trprow"><span>Дневной бюджет</span><span>'+fmt(_trCtx.dayBal)+' → <b style="color:'+(dayNew<0?'var(--rd)':'var(--gd)')+'">'+fmt(dayNew)+'</b></span></div>';
+  }
   /* Цена решения в понятных единицах: на сколько изменится каждый
      оставшийся день */
   var dNorm=cb?cb.dailyBudget-bb.dailyBudget:0;
@@ -3372,7 +3431,7 @@ function bindWiz(){
       incomes:d.incomes.map(function(i){return touch(Object.assign({},i,{amount:pf(i.amount)||0}));}),
       planned:d.planned.map(function(p){return touch(Object.assign({},p,{amount:pf(p.amount)||0}));}),
       dailyBudget:avail>0?avail/days:0,
-      pot:avail,potV:2,
+      pot:avail,potV:2,eqV:1,
       rates:[{from:d.dateFrom,v:avail>0?avail/days:0}]};
     /* Даты доходов посчитаны в initWD от ПЕРВОНАЧАЛЬНЫХ границ, а wzDts мог
        их потом подвинуть — тогда перенесённая дата оказывается за пределами

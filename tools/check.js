@@ -299,7 +299,8 @@ function checkPlural(ok){
     /* любая правка котла — перевод в категорию и обратно, как это делает doTr */
     b.planned[0].amount+=1000;recalcDaily(b);
     b.planned[0].amount-=1000;recalcDaily(b);
-    var want=(potOf(b)-accrued(b,accrualStart(b),prevDay(today())))/getDays(today(),b.dateTo);
+    /* с 07.12.2026 правка выравнивает («А1»): свободное = котёл − дневные до сегодня */
+    var want=(potOf(b)-dailyBefore(b,today()))/getDays(today(),b.dateTo);
     return {before:before,d:b.dailyBudget,bal:calcDayBal(b),want:want,inv:inv()};
   });
   ok('залипшая в минусе норма сводится при первой правке, без перезапуска',
@@ -320,6 +321,72 @@ function checkPlural(ok){
   ok('категорийная трата дня видна в подписи, а не тонет в нуле',/по категориям/i.test(r.sub),r.sub);
   ok('но полоса от неё не обнулилась — она про дневной запас',r.w>0&&r.bal>0,r);
   ok('без категорийных трат лишней подписи нет',!/по категориям/.test(r.before),r.before);
+
+  /* ── 11б. Выравнивание при правке («А1», 07.12.2026) ──
+     Воспроизводит 7 декабря 2026: подарок в доход поднял норму, пару дней
+     начислялось по высокой ставке, потом котёл урезали — и сведение оставило
+     «осталось 32 202 ₽, завтра +1 605 ₽». Теперь правка обязана сделать
+     остаток на сегодня (до сегодняшних трат) равным норме на завтра. */
+  console.log('\n11б. Выравнивание при правке');
+  r=await pg2.evaluate(()=>{
+    var b=getAB();
+    S.txs.push({id:'t-eq1',seq:96,date:prevDay(today()),name:'Хлеб',category:'',categoryEmoji:'',
+      plannedCatId:null,amount:700,budgetId:b.id,mod:Date.now()});
+    invalidateSpentCache();
+    /* перекос: прожитые дни начислены втрое выше нынешней нормы */
+    var d0=rateOn(b,today());
+    b.rates=[{from:b.dateFrom,v:d0*3},{from:today(),v:d0}];
+    var skew=calcDayBal(b);
+    b.incomes.push(touch({id:'gift',name:'Подарок',emoji:'',amount:40000,recur:false}));recalcDaily(b);
+    b.planned[0].amount+=40000;touch(b.planned[0]);recalcDaily(b);
+    invalidateSpentCache();
+    var res=0;for(var i=0;i<b.planned.length;i++){var q=calcCatRem(b,b.planned[i].id);if(q>0)res+=q;}
+    var st=0;for(var j=0;j<S.txs.length;j++){var x=S.txs[j];if(x.budgetId===b.id&&!x.plannedCatId&&x.date===today())st+=x.amount;}
+    var bal=calcDayBal(b);
+    return{skew:skew,d:b.dailyBudget,bal:bal,st:st,
+      inv:bal+accrued(b,nextDay(today()),b.dateTo)+res-calcTotalBal(b),
+      sumAcc:accrued(b,accrualStart(b),b.dateTo)-b.pot};
+  });
+  ok('после правки остаток на сегодня равен норме на завтра',Math.abs(r.bal+r.st-r.d)<0.01&&r.skew>r.bal,r);
+  ok('начисления за период по-прежнему равны котлу',Math.abs(r.sumAcc)<0.01,r);
+  ok('и денежный инвариант сходится после выравнивания',Math.abs(r.inv)<0.01,r);
+  r=await pg2.evaluate(()=>{
+    var b=getAB(),d=b.dailyBudget;
+    /* урезаем на 300 больше свободного: котёл остаётся ≥ 0 (дневных до
+       сегодня 700). Котёл ниже нуля — отдельный край: accrued не начисляет
+       минус, и старый код вёл себя там так же. */
+    var free=b.pot-dailyBefore(b,today());
+    b.planned[0].amount+=free+300;touch(b.planned[0]);recalcDaily(b);invalidateSpentCache();
+    var bal=calcDayBal(b);
+    b.planned[0].amount-=free+300;touch(b.planned[0]);recalcDaily(b);invalidateSpentCache();
+    return{bal:bal,d0:d,d1:b.dailyBudget};
+  });
+  ok('урезание глубже свободного показывает долг, а не теряет его',r.bal<-299&&r.bal>-301,r);
+  ok('и откат возвращает норму до копейки',Math.abs(r.d0-r.d1)<0.01,r);
+  /* разовое выравнивание при загрузке: перекос из старой версии не доживает до конца периода */
+  const pgE=await (await br.newContext({viewport:{width:430,height:932}})).newPage();
+  pgE.on('pageerror',e=>{console.log('PAGEERROR(eq):',e.message);fails++;});
+  await pgE.addInitScript(freezeDate('2026-09-10'));
+  await pgE.goto(url);
+  await pgE.evaluate(st=>{
+    var b=st.budgets.filter(function(x){return x.id==='b-sep';})[0];
+    b.rates=[{from:b.dateFrom,v:b.rates[0].v*3},{from:'2026-09-10',v:b.rates[0].v/3}];
+    st.activeBudgetId='b-sep';
+    window.__CLOUD__=JSON.parse(JSON.stringify(st));
+    localStorage.setItem('budget_last_uid','u1');
+    localStorage.setItem('budget_backup_u1',JSON.stringify(st));},seedState());
+  await pgE.evaluate(()=>window.__initApp());
+  await pgE.waitForTimeout(900);
+  r=await pgE.evaluate(()=>{var b=getAB();return{id:b.id,eqV:b.eqV,bal:calcDayBal(b),d:b.dailyBudget};});
+  ok('старый перекос выравнивается один раз при загрузке',r.id==='b-sep'&&r.eqV===1&&Math.abs(r.bal-r.d)<0.01,r);
+  /* меню периода: сегодня + ещё начислят + отложено на категории = общий остаток — на экране */
+  r=await pgE.evaluate(()=>{togDrop();var rows={};
+    document.querySelectorAll('.drop-stats .drop-r').forEach(function(x){
+      rows[x.querySelector('label').textContent.replace(/ до .*/,'')]=parseInt(x.querySelector('b').textContent.replace(/[^0-9−-]/g,'').replace('−','-'),10);});
+    togDrop();return rows;});
+  ok('в меню есть «Отложено на категории», и строки складываются в общий остаток',
+     r['Отложено на категории']>0&&Math.abs(r['Осталось на сегодня']+(r['Ещё начислят']||0)+r['Отложено на категории']-r['Общий остаток'])<=2,r);
+  await pgE.close();
 
   /* ── 12. Дата у дохода и детализация сводки ──
      Своя страница с чистым посевом: к этому месту блоки 7 и 11 уже создали
