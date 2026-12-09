@@ -484,6 +484,9 @@ input[type="date"].inp{display:flex;align-items:center;}
 .cq-b.on{box-shadow:inset 0 0 0 1.5px var(--ac);}
 .cq-n{width:32px;height:32px;border-radius:10px;background:var(--s3);display:grid;place-items:center;font-family:var(--num);font-weight:600;}
 :root[data-theme="light"] .cq-n{background:var(--s2);}
+.cq-b:disabled{color:var(--mt);}
+.cq-b:disabled .cq-n{background:transparent;}
+.cq-hint{margin:4px 8px 0;color:var(--mt);font-size:0.8125rem;}
 .pop .cmonth{padding:12px 8px 4px;}
 .ask-hint{padding:8px 16px 0;}
 
@@ -498,6 +501,13 @@ input[type="date"].inp{display:flex;align-items:center;}
 .kv b{font-family:var(--num);font-variant-numeric:tabular-nums;white-space:nowrap;}
 .kv.pend{padding-top:2px;font-size:0.8125rem;}
 .kv.pend b{font-weight:500;color:var(--mt);}
+.income-hero summary{display:block;min-height:44px;margin-top:8px;padding:8px 0 2px;list-style:none;cursor:pointer;touch-action:manipulation;}
+.income-hero summary::-webkit-details-marker{display:none;}
+.income-hero summary .bar{display:block;margin-top:10px;}
+.income-budget-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;}
+.income-budget-row b{margin-left:auto;font-size:1.125rem;white-space:nowrap;}
+.income-budget-row svg{flex:none;color:var(--mt);}
+.income-hero details[open] .income-budget-row svg{transform:rotate(180deg);}
 
 /* Окна: иконка категории выбирается из набора */
 .icob{display:grid;place-items:center;padding:0;}
@@ -1990,7 +2000,7 @@ function renderBg(){
     for(var i=0;i<els.length;i++)keep.push({id:els[i].id,v:els[i].value,c:els[i].checked});
   }
   var qa=document.getElementById('qa-inp'), qv=qa?qa.value:null;
-  render();
+  render(!m&&document.activeElement===qa?qa:null);
   if(m&&modal===m){
     for(var j=0;j<keep.length;j++){
       var el=document.getElementById(keep[j].id);
@@ -2002,9 +2012,33 @@ function renderBg(){
     if(pa&&(m.type==='add-planned'||m.type==='edit-planned'))updPlnPrev(pa.value);
   }
   var qa2=document.getElementById('qa-inp');
-  if(qa2&&qv!==null&&!qa2.value)qa2.value=qv;
+  if(qa2&&qa2!==qa&&qv!==null&&!qa2.value)qa2.value=qv;
 }
-function render(){
+
+/* При фоновом обновлении сохраняем поле и его родителей в живом DOM.
+   Меняем соседние узлы: так не сбрасываются фокус, выделение и ввод текста. */
+function renderAroundQuickInput(app,html,input){
+  var template=document.createElement('template');
+  template.innerHTML=html;
+  var current=input, incoming=template.content.querySelector('#qa-inp'), anchors=[];
+  while(current&&incoming&&current!==app&&incoming!==template.content){
+    if(current.tagName!==incoming.tagName||current.className!==incoming.className||current.id!==incoming.id)return false;
+    anchors.push([current,incoming]);
+    current=current.parentNode;
+    incoming=incoming.parentNode;
+  }
+  if(current!==app||incoming!==template.content)return false;
+  for(var i=0;i<anchors.length;i++){
+    var anchor=anchors[i][0], next=anchors[i][1];
+    while(anchor.previousSibling)anchor.previousSibling.remove();
+    while(anchor.nextSibling)anchor.nextSibling.remove();
+    while(next.previousSibling)anchor.before(next.parentNode.firstChild);
+    while(next.nextSibling)anchor.parentNode.appendChild(next.nextSibling);
+  }
+  return true;
+}
+
+function render(quickInput){
   /* Убеждаемся что auth-экран скрыт, #app виден */
   var authScr=document.getElementById('auth-screen');
   if(authScr)authScr.style.display='none';
@@ -2032,7 +2066,7 @@ function render(){
   /* Слои: страница — обычный поток; нижнее меню 120; тост 130;
      затемнение 400; выпадающие меню и окна 401. */
   var showMenuBk = (txMenu||incMenu||plnMenu)&&!qaDrop&&!catPick;
-  app.innerHTML=
+  var html=
     ((drop||usrMenu)?'<div class="bk-drop" onclick="closeBk()" aria-hidden="true"></div>':'')+
     rHeader(b)+
     '<main class="pg" role="main">'+pg+'</main>'+
@@ -2040,6 +2074,7 @@ function render(){
     (modal?rModal(b):'')+
     (showMenuBk?'<div class="bk-menu" onclick="closeBk()"></div>':'')+
     ((qaDrop||catPick)?'<div class="bk-cal" onclick="closeQaCal()"></div>':'');
+  if(!quickInput||quickInput!==document.activeElement||!renderAroundQuickInput(app,html,quickInput))app.innerHTML=html;
   bindMain(b);
   fixMenus();
   if(modal&&modal.type==='transfer')updTrPrev();
@@ -2314,18 +2349,24 @@ function themePref(){try{return localStorage.getItem('sintra_theme')||'dark';}ca
 function setTheme(v){try{localStorage.setItem('sintra_theme',v);}catch(e){}applyTheme();render();}
 
 /* ── CALENDAR POPUP ──────────────────────────── */
+function budgetContainsDate(b,date){return date>=b.dateFrom&&date<=b.dateTo;}
 /* ── Выбор дня: выпадает под чипом даты ── */
-function rCalPop(){
+function rCalPop(b){
   var now=new Date(),y=now.getFullYear(),m=now.getMonth();
-  var td=today(),yd=yesterday();
+  var ydO=new Date(y,m,now.getDate()-1);
+  var td=localISO(now),yd=localISO(ydO);
+  var showStart=yd<b.dateFrom;
   var DN=['пн','вт','ср','чт','пт','сб','вс'];
-  var ydO=new Date();ydO.setDate(ydO.getDate()-1);
-  function q(v,num,l){
-    var on=qaDate===v;
-    return '<button type="button" class="cq-b'+(on?' on':'')+'" onclick="setQD(\''+v+'\')" aria-pressed="'+(on?'true':'false')+'"><span class="cq-n">'+num+'</span>'+l+(on?SV(IP.check,16,2.8):'')+'</button>';
+  function q(v,date,num,l){
+    var allowed=budgetContainsDate(b,date),on=allowed&&qaDate===v;
+    return '<button type="button" class="cq-b'+(on?' on':'')+'"'+
+      (allowed?' onclick="setQD(\''+v+'\')"':' disabled')+
+      ' aria-pressed="'+(on?'true':'false')+'"><span class="cq-n">'+num+'</span>'+l+(on?SV(IP.check,16,2.8):'')+'</button>';
   }
-  var h='<div class="pop" onclick="event.stopPropagation()" role="dialog" aria-label="День траты">'+
-    '<div class="cq">'+q('yesterday',ydO.getDate(),'Вчера')+q('today',now.getDate(),'Сегодня')+'</div>'+
+  var h='<div class="pop" onclick="event.stopPropagation()" role="dialog" aria-label="День траты"'+
+    (showStart?' aria-describedby="cq-hint"':'')+'>'+
+    '<div class="cq">'+q('yesterday',yd,ydO.getDate(),'Вчера')+q('today',td,now.getDate(),'Сегодня')+'</div>'+
+    (showStart?'<p class="cq-hint" id="cq-hint">Бюджет начинается '+_DF_LONG.format(new Date(b.dateFrom+'T00:00:00'))+'</p>':'')+
     '<div class="cmonth">'+MN_NOM[m]+' '+y+'</div><div class="cgrid">';
   for(var di=0;di<7;di++)h+='<div class="cdh">'+DN[di]+'</div>';
   var first=new Date(y,m,1).getDay();first=first===0?6:first-1;
@@ -2333,10 +2374,10 @@ function rCalPop(){
   for(var bl=0;bl<first;bl++)h+='<div></div>';
   for(var dd=1;dd<=dim;dd++){
     var ds=y+'-'+String(m+1).padStart(2,'0')+'-'+String(dd).padStart(2,'0');
-    var isTd=ds===td,isFut=ds>td;
-    var isSel=(qaDate==='custom'&&qaCustom===ds)||(qaDate==='today'&&isTd)||(qaDate==='yesterday'&&ds===yd);
+    var isTd=ds===td,allowed=ds<=td&&budgetContainsDate(b,ds);
+    var isSel=allowed&&((qaDate==='custom'&&qaCustom===ds)||(qaDate==='today'&&isTd)||(qaDate==='yesterday'&&ds===yd));
     h+='<button type="button" class="cday'+(isTd?' ctd':'')+(isSel?' csel':'')+'"'+
-      (isFut?' disabled':' onclick="pickDay(\''+ds+'\')"')+'>'+dd+'</button>';
+      (allowed?' onclick="pickDay(\''+ds+'\')"':' disabled')+'>'+dd+'</button>';
   }
   return h+'</div></div>';
 }
@@ -2506,7 +2547,7 @@ function rHistory(b){
       '<button type="button" class="qchip qc-day'+(notToday?' hot':'')+(qaDrop?' open':'')+'" onclick="togCal(event)" aria-haspopup="dialog" aria-expanded="'+(qaDrop?'true':'false')+'" aria-label="День: '+dLbl+'. Изменить">'+
         SV(IP.cal,16,2.2)+'<span class="qc-t">'+dLbl+'</span>'+SV(IP.chev,14,2.6)+'</button>'+
       (catPick?rCatPop(b):'')+
-      (qaDrop?rCalPop():'')+
+      (qaDrop?rCalPop(b):'')+
     '</div>'+
     '<div class="ask-hint" id="qa-hint" aria-live="polite"></div>'+
   '</div>';
@@ -2632,16 +2673,12 @@ function rIncomes(b){
   var cashBal=calcCashBal(b), pend=incPending(b), td=today();
   var pct=ti>0?Math.max(0,Math.min(100,totalBal/ti*100)):0;
   function row(l,v,cls){return '<div class="kv"><span>'+l+'</span><b'+(cls?' class="'+cls+'"':'')+'>'+v+'</b></div>';}
-  /* «На картах сейчас» — только когда есть чего ждать; без ожидаемых
-     поступлений это то же число, что и общий остаток */
-  var cash='';
-  if(pend.length){
-    var run=cashBal;
-    cash=row('На картах сейчас',fmt(cashBal),cashBal>=0?'gd':'rd');
-    for(var p=0;p<pend.length;p++){
-      run+=pend[p].amount;
-      cash+='<div class="kv pend"><span>'+fmtSh(pend[p].date)+' · '+esc(pend[p].name)+'</span><b>+'+fmt(pend[p].amount)+' → '+fmt(run)+'</b></div>';
-    }
+  var details=document.getElementById('income-breakdown');
+  var keepOpen=details&&details.open&&details.dataset.budgetId===String(b.id);
+  var pending='', run=cashBal;
+  for(var p=0;p<pend.length;p++){
+    run+=pend[p].amount;
+    pending+='<div class="kv pend"><span>'+fmtSh(pend[p].date)+' · '+esc(pend[p].name)+'</span><b>+'+fmt(pend[p].amount)+' → '+fmt(run)+'</b></div>';
   }
   var rows='';
   for(var k=0;k<b.incomes.length;k++){
@@ -2654,16 +2691,22 @@ function rIncomes(b){
       '<span class="am">'+(inc.recur?REP():'')+fmt(inc.amount)+'</span>'+
     '</button>';
   }
-  return '<section class="hero" aria-label="Общий остаток">'+
-      '<div class="hero-top"><span>Общий остаток</span><span>до '+fmtSh(b.dateTo)+'</span></div>'+
-      '<div class="big md '+(totalBal>=0?'gd':'rd')+'">'+(totalBal<0?'−':'')+fmt(Math.abs(totalBal))+'</div>'+
-      '<div class="bar" role="img" aria-label="Осталось '+Math.round(pct)+'% дохода"><i style="width:'+pct.toFixed(1)+'%"></i></div>'+
-      '<div class="kvs">'+
-        cash+
-        row('Всего доходов',fmt(ti),'gd')+
-        row('Потрачено всего','−'+fmt(ti-totalBal))+
-        row('Дневной бюджет',fmt(b.dailyBudget)+' / день')+
-      '</div>'+
+  return '<section class="hero income-hero" aria-label="Остатки за период">'+
+      '<div class="hero-top"><span>На картах сейчас</span><span>до '+fmtSh(b.dateTo)+'</span></div>'+
+      '<div class="big md '+(cashBal>=0?'gd':'rd')+'">'+(cashBal<0?'−':'')+fmt(Math.abs(cashBal))+'</div>'+
+      '<details id="income-breakdown" data-budget-id="'+esc(b.id)+'"'+(keepOpen?' open':'')+'>'+
+        '<summary><span class="income-budget-row"><span>Остаток бюджета</span>'+
+          '<b class="num '+(totalBal>=0?'gd':'rd')+'">'+(totalBal<0?'−':'')+fmt(Math.abs(totalBal))+'</b>'+SV(IP.chev,16,2.4)+'</span>'+
+          '<span class="bar" role="img" aria-label="Осталось '+Math.round(pct)+'% дохода">'+
+            '<i style="width:'+pct.toFixed(1)+'%"></i></span>'+
+        '</summary>'+
+        '<div class="kvs">'+
+          pending+
+          row('Всего доходов',fmt(ti),'gd')+
+          row('Потрачено всего','−'+fmt(ti-totalBal))+
+          row('Дневной бюджет',fmt(b.dailyBudget)+' / день')+
+        '</div>'+
+      '</details>'+
     '</section>'+
     '<div class="dh"><span class="dh-t">Источники<small>'+fmt(ti)+'</small></span>'+
       '<button type="button" class="btn bp sm" onclick="om(\'add-income\')">'+SV(IP.plus,16,2.8)+'Добавить</button></div>'+
@@ -3212,7 +3255,7 @@ function bindMain(b){
     else if(qaDate==='custom'&&qaCustom)useDate=qaCustom;
     /* Дата обязана попадать в период бюджета, иначе трата уедет в чужой
        месяц и исказит балансы обоих периодов */
-    if(useDate<b.dateFrom||useDate>b.dateTo){
+    if(!budgetContainsDate(b,useDate)){
       alert('Дата '+fmtSh(useDate)+' вне периода бюджета ('+fmtSh(b.dateFrom)+' — '+fmtSh(b.dateTo)+').');
       return;
     }
@@ -3381,10 +3424,8 @@ function bindMain(b){
     save();modal=null;render();
   };
 
-  setTimeout(function(){
-    var qa=document.getElementById('qa-inp');
-    if(qa)qa.addEventListener('keydown',function(e){if(e.key==='Enter')window.doQA();});
-  },20);
+  var qa=document.getElementById('qa-inp');
+  if(qa)qa.onkeydown=function(e){if(e.key==='Enter')window.doQA();};
 }
 
 function bindWiz(){
